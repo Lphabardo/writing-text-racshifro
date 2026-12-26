@@ -27,6 +27,8 @@ pre{white-space:pre-wrap;font:inherit}
 <input id="model" value="gemini-3.8-flash">
 <label for="rules">Инструкция и список слов (вставьте один раз, сохранится)</label>
 <textarea id="rules" rows="8"></textarea>
+<label for="swaps">Замены после расшифровки (слово = замена; пусто после «=» — удалить)</label>
+<textarea id="swaps" rows="6"></textarea>
 <label for="files">Аудиозаписи: MP3, M4A, WAV (можно несколько)</label>
 <input id="files" type="file" accept="audio/*,.m4a,.mp3,.wav" multiple>
 <label for="from">С какой минуты (0 — с начала)</label>
@@ -43,6 +45,7 @@ const $ = id => document.getElementById(id);
 const load = k => { try { return localStorage.getItem(k) } catch { return null } };
 const save = (k, v) => { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k) } catch {} };
 $('rules').value = load('rules') || '';
+$('swaps').value = load('swaps') ?? 'мхм =\nугу =\nага =\nэ =\nшто = мишто';
 $('key').value = load('key') || '';
 $('keep').checked = !!load('key');
 
@@ -73,6 +76,21 @@ async function split(file, from, to) {
     parts.push(mono);
   }
   return { start, step, parts };
+}
+
+// замены выполняет сама страница, поэтому они срабатывают всегда
+function fix(text, list) {
+  for (const line of list.split('\n')) {
+    const [from, to = ''] = line.split('=').map(x => x.trim());
+    if (!from || !line.includes('=')) continue;
+    const word = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    text = text.replace(new RegExp(`(?<![\\p{L}-])${word}(?![\\p{L}-])`, 'giu'),
+      m => m[0] !== m[0].toLowerCase() && to ? to[0].toUpperCase() + to.slice(1) : to);
+  }
+  return text.split('\n')
+    .map(l => l.replace(/^(\s*-)?\s*[,.!…]+\s*/, (m, d) => d ? '- ' : '').replace(/,(\s*[,.?!])+/g, ',').replace(/ {2,}/g, ' ')
+      .replace(/^- (\p{Ll})/u, (m, c) => '- ' + c.toUpperCase()))
+    .filter(l => /[\p{L}\d]/u.test(l)).join('\n');
 }
 
 const base64 = bytes => new Promise(ok => {
@@ -130,6 +148,7 @@ $('go').onclick = async () => {
   if (!$('key').value.trim() || !$('rules').value.trim() || !files.length)
     return $('status').textContent = 'Заполните ключ, инструкцию и выберите аудиозапись.';
   save('rules', $('rules').value);
+  save('swaps', $('swaps').value || ' ');
   save('key', $('keep').checked ? $('key').value : '');
   $('go').disabled = true;
   let failed = 0;
@@ -144,7 +163,7 @@ $('go').onclick = async () => {
       const { start, step, parts } = await split(file, +$('from').value, +$('to').value);
       for (let i = 0; i < parts.length; i++) {
         $('status').textContent = `${name}: кусок ${i+1} из ${parts.length}…`;
-        pre.textContent += shift(await ask(parts[i]), start + i * step) + '\n';
+        pre.textContent += shift(fix(await ask(parts[i]), $('swaps').value), start + i * step) + '\n';
       }
     } catch (e) {
       failed++;
