@@ -15,7 +15,7 @@ button{cursor:pointer;margin:14px 8px 0 0}
 #go{background:var(--acc);color:var(--bg);border-color:var(--acc)}
 button:disabled{opacity:.5}
 article{margin-top:24px;border-top:2px solid var(--acc)}
-pre{white-space:pre-wrap;font:inherit}
+audio{width:100%;margin-top:18px}article textarea{min-height:12em}.w button{margin:6px 6px 0 0;padding:3px 8px}.w b{background:#ffe066;color:#222;padding:0 4px}
 </style>
 </head>
 <body>
@@ -29,6 +29,12 @@ pre{white-space:pre-wrap;font:inherit}
 <textarea id="rules" rows="8"></textarea>
 <label for="swaps">Замены после расшифровки (слово = замена; пусто после «=» — удалить)</label>
 <textarea id="swaps" rows="6"></textarea>
+<label for="refs">Мои проверенные тексты (.docx, .txt): для написания и проверки слов</label>
+<input id="refs" type="file" accept=".txt,.docx" multiple><small id="refinfo"></small>
+<label for="samples">Аудиопримеры: до 3 коротких записей и тексты с теми же именами (выбрать всё сразу)</label>
+<input id="samples" type="file" accept="audio/*,.m4a,.txt,.docx" multiple>
+<label for="size">Длина куска, секунд</label>
+<input id="size" type="number" min="30" max="300" value="60">
 <label for="files">Аудиозаписи: MP3, M4A, WAV (можно несколько)</label>
 <input id="files" type="file" accept="audio/*,.m4a,.mp3,.wav" multiple>
 <label for="from">С какой минуты (0 — с начала)</label>
@@ -68,7 +74,7 @@ async function split(file, from, to) {
   const channels = Array.from({ length: audio.numberOfChannels }, (_, c) => audio.getChannelData(c));
   const start = from * 60, end = to ? Math.min(to * 60, audio.duration) : audio.duration;
   if (start >= end) throw new Error('проверьте минуты: такого отрезка в записи нет');
-  const step = 300, parts = [];
+  const step = Math.min(300, Math.max(30, +$('size').value || 60)), parts = [];
   for (let t = start; t < end; t += step) {
     const a = Math.floor(t * RATE), b = Math.floor(Math.min(t + step, end) * RATE);
     const mono = new Float32Array(b - a);
@@ -99,9 +105,9 @@ const base64 = bytes => new Promise(ok => {
   r.readAsDataURL(new Blob([bytes]));
 });
 
-async function ask(part) {
-  const body = JSON.stringify({ contents: [{ parts: [
-    { text: $('rules').value },
+async function ask(part, extra) {
+  const body = JSON.stringify({ contents: [{ parts: [...extra,
+    { text: 'Теперь расшифруй ТОЛЬКО следующую запись. Пиши лишь то, что в ней звучит: ничего не добавляй, не объясняй и не переноси фразы из примеров. Сомнительное слово помечай (?).' },
     { inline_data: { mime_type: 'audio/wav', data: await base64(wav(part)) } }
   ] }] });
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + $('model').value.trim() + ':generateContent';
@@ -143,42 +149,162 @@ async function docx(text, name) {
   a.click();
 }
 
+const words = t => t.toLowerCase().match(/[\p{L}]+(-[\p{L}]+)*/gu) || [];
+let refs = load('refs') || '', vocab = new Set(words(refs)), blocks = [];
+const info = () => $('refinfo').textContent = refs ? `Сохранено слов: ${words(refs).length}` : '';
+info();
+async function readText(f) {
+  if (!/\.docx$/i.test(f.name)) return f.text();
+  const xml = await (await JSZip.loadAsync(f)).file('word/document.xml').async('string');
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  return [...doc.getElementsByTagName('w:p')].map(p => [...p.getElementsByTagName('w:t')].map(t => t.textContent).join('')).join('\n');
+}
+$('refs').onchange = async () => {
+  refs = (await Promise.all([...$('refs').files].map(readText))).join('\n');
+  vocab = new Set(words(refs));
+  save('refs', refs);
+  info();
+};
+
+async function examples() {
+  const all = [...$('samples').files], base = f => f.name.replace(/\.[^.]+$/, '');
+  const out = [];
+  if (refs) out.push({ text: 'Образцы того, как пишутся слова этого диалекта. Это НЕ содержание записи:\n' + refs.split(/\s+/).slice(0, 2500).join(' ') });
+  for (const a of all.filter(f => !/\.(txt|docx)$/i.test(f.name)).slice(0, 3)) {
+    const t = all.find(f => /\.(txt|docx)$/i.test(f.name) && base(f) === base(a));
+    if (!t) throw new Error('нет текста для примера ' + a.name);
+    const { parts } = await split(a, 0, 1.5);
+    out.push({ text: 'Пример записи:' }, { inline_data: { mime_type: 'audio/wav', data: await base64(wav(parts[0])) } },
+      { text: 'Точная расшифровка этого примера:\n' + await readText(t) });
+  }
+  return out;
+}
+
+function distance(a, b) {
+  let row = [...Array(b.length + 1).keys()];
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++)
+      next[j] = Math.min(next[j-1] + 1, row[j] + 1, row[j-1] + (a[i-1] === b[j-1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length];
+}
+
+function check(area, box) {
+  box.textContent = '';
+  if (!vocab.size) return;
+  for (const w of new Set(words(area.value))) {
+    if (vocab.has(w) || w === 'неразборчиво') continue;
+    const line = document.createElement('div'), mark = document.createElement('b');
+    mark.textContent = w;
+    line.append(mark, ' ');
+    const near = [...vocab].filter(v => Math.abs(v.length - w.length) < 3)
+      .map(v => [distance(w, v), v]).filter(x => x[0] <= (w.length > 5 ? 2 : 1))
+      .sort((x, y) => x[0] - y[0]).slice(0, 3);
+    for (const [, v] of near) {
+      const btn = document.createElement('button');
+      btn.textContent = v;
+      btn.onclick = () => {
+        area.value = area.value.replace(new RegExp(`(?<![\\p{L}-])${w}(?![\\p{L}-])`, 'giu'),
+          m => m[0] !== m[0].toLowerCase() ? v[0].toUpperCase() + v.slice(1) : v);
+        line.remove();
+      };
+      line.append(btn);
+    }
+    box.append(line);
+  }
+}
+
+// совпавшие слова черновика и исправленного текста
+function compare(a, b, pairs) {
+  const d = Array.from({ length: a.length + 1 }, () => Array(b.length + 1).fill(0));
+  for (let i = 1; i <= a.length; i++)
+    for (let j = 1; j <= b.length; j++)
+      d[i][j] = Math.min(d[i-1][j] + 1, d[i][j-1] + 1, d[i-1][j-1] + (a[i-1] === b[j-1] ? 0 : 1));
+  let i = a.length, j = b.length, same = 0;
+  while (i && j) {
+    const sub = a[i-1] === b[j-1] ? 0 : 1;
+    if (d[i][j] === d[i-1][j-1] + sub) {
+      if (!sub) same++; else pairs.push(a[i-1] + ' = ' + b[j-1]);
+      i--; j--;
+    } else if (d[i][j] === d[i-1][j] + 1) i--; else j--;
+  }
+  return same;
+}
+
+const button = (label, fn, where) => {
+  const b = document.createElement('button');
+  b.textContent = label;
+  b.onclick = fn;
+  where.append(b);
+};
+
 $('go').onclick = async () => {
   const files = [...$('files').files];
   if (!$('key').value.trim() || !$('rules').value.trim() || !files.length)
     return $('status').textContent = 'Заполните ключ, инструкцию и выберите аудиозапись.';
   save('rules', $('rules').value);
-  save('swaps', $('swaps').value || ' ');
   save('key', $('keep').checked ? $('key').value : '');
+  save('swaps', $('swaps').value || ' ');
   $('go').disabled = true;
   let failed = 0;
   for (const file of files) {
     const name = file.name.replace(/\.[^.]+$/, '');
-    const box = document.createElement('article');
-    const h = document.createElement('h2'), pre = document.createElement('pre');
+    const art = document.createElement('article'), h = document.createElement('h2');
+    const mine = [];
     h.textContent = name;
-    box.append(h, pre);
-    $('out').append(box);
+    art.append(h);
+    $('out').append(art);
+    const text = () => mine.map(x => x.area.value).join('\n');
     try {
+      const extra = await examples();
       const { start, step, parts } = await split(file, +$('from').value, +$('to').value);
       for (let i = 0; i < parts.length; i++) {
         $('status').textContent = `${name}: кусок ${i+1} из ${parts.length}…`;
-        pre.textContent += shift(fix(await ask(parts[i]), $('swaps').value), start + i * step) + '\n';
+        const draft = shift(fix(await ask(parts[i], extra), $('swaps').value), start + i * step);
+        const player = document.createElement('audio'), area = document.createElement('textarea'), list = document.createElement('div');
+        player.controls = true;
+        player.src = URL.createObjectURL(new Blob([wav(parts[i])], { type: 'audio/wav' }));
+        area.value = draft;
+        list.className = 'w';
+        art.append(player);
+        button('Медленнее / обычно', () => player.playbackRate = player.playbackRate === 1 ? 0.7 : 1, art);
+        art.append(area);
+        button('Проверить слова', () => check(area, list), art);
+        art.append(list);
+        check(area, list);
+        mine.push({ area, draft });
       }
     } catch (e) {
       failed++;
-      pre.textContent += `\n[ОШИБКА, расшифровка неполная: ${e.message}]`;
+      art.append(`ОШИБКА, расшифровка неполная: ${e.message}`);
     }
-    for (const [label, fn] of [['Скачать .docx', () => docx(pre.textContent, name)], ['Копировать', () => navigator.clipboard.writeText(pre.textContent)]]) {
-      const btn = document.createElement('button');
-      btn.textContent = label;
-      btn.onclick = fn;
-      box.append(btn);
-    }
+    const result = document.createElement('p');
+    button('Скачать .docx', () => docx(text(), name), art);
+    button('Копировать', () => navigator.clipboard.writeText(text()), art);
+    button('Посчитать точность', () => {
+      let same = 0, total = 0; const pairs = [];
+      for (const x of mine) {
+        const fixed = words(x.area.value);
+        same += compare(words(x.draft), fixed, pairs);
+        total += fixed.length;
+      }
+      const count = {};
+      pairs.forEach(p => count[p] = (count[p] || 0) + 1);
+      const often = Object.keys(count).filter(p => count[p] > 1);
+      result.textContent = `Верных слов: ${total ? Math.round(100 * same / total) : 0}%. Частые ошибки: ${often.join('; ') || 'нет'}`;
+      if (often.length) button('Добавить в «Замены»', () => {
+        $('swaps').value = ($('swaps').value.trim() + '\n' + often.join('\n')).trim();
+        save('swaps', $('swaps').value);
+      }, result);
+    }, art);
+    art.append(result);
   }
-  $('status').textContent = failed ? `Готово, но с ошибками: ${failed}. Они отмечены в тексте.` : 'Готово.';
+  $('status').textContent = failed ? `Готово, но с ошибками: ${failed}.` : 'Готово. Исправьте текст и скачайте: правки нигде не сохраняются сами.';
   $('go').disabled = false;
 };
+onbeforeunload = e => { if ($('out').children.length) e.preventDefault(); };
 </script>
 </body>
 </html>
