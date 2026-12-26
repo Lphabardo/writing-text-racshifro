@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Расшифровка записей</title>
+<style>
+:root{--bg:#f3f6f5;--fg:#17302c;--box:#fff;--line:#b9ccc7;--acc:#0f6b5c;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#10201d;--fg:#e4efec;--box:#182d29;--line:#365049;--acc:#4fbfa8}}
+body{margin:0 auto;max-width:720px;padding:20px;background:var(--bg);color:var(--fg);font:17px/1.5 Georgia,serif}
+label{display:block;margin:18px 0 4px}
+input,textarea,button{font:inherit;color:inherit;background:var(--box);border:1px solid var(--line);border-radius:6px;padding:9px;box-sizing:border-box}
+input:not([type=checkbox]),textarea{width:100%}
+button{cursor:pointer;margin:14px 8px 0 0}
+#go{background:var(--acc);color:var(--bg);border-color:var(--acc)}
+button:disabled{opacity:.5}
+article{margin-top:24px;border-top:2px solid var(--acc)}
+pre{white-space:pre-wrap;font:inherit}
+</style>
+</head>
+<body>
+<h1>Расшифровка записей</h1>
+<label for="key">API-ключ Gemini</label>
+<input id="key" type="password" autocomplete="off">
+<label><input id="keep" type="checkbox"> Запомнить ключ на этом устройстве</label>
+<label for="model">Модель</label>
+<input id="model" value="gemini-3.8-flash">
+<label for="rules">Инструкция и список слов (вставьте один раз, сохранится)</label>
+<textarea id="rules" rows="8"></textarea>
+<label for="files">MP3-записи (можно несколько)</label>
+<input id="files" type="file" accept=".mp3,audio/mpeg" multiple>
+<label for="limit">Сколько минут обработать (0 — всю запись)</label>
+<input id="limit" type="number" min="0" value="5">
+<button id="go">Расшифровать</button>
+<p id="status" role="status"></p>
+<div id="out"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const load = k => { try { return localStorage.getItem(k) } catch { return null } };
+const save = (k, v) => { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k) } catch {} };
+$('rules').value = load('rules') || '';
+$('key').value = load('key') || '';
+$('keep').checked = !!load('key');
+
+const duration = file => new Promise((ok, no) => {
+  const a = new Audio(), url = URL.createObjectURL(file);
+  a.onloadedmetadata = () => { URL.revokeObjectURL(url); ok(a.duration) };
+  a.onerror = () => no(new Error('не удалось прочитать MP3'));
+  a.src = url;
+});
+
+// режем MP3 по началу кадра, примерно по 5 минут
+async function split(file) {
+  const sec = await duration(file);
+  const b = new Uint8Array(await file.arrayBuffer());
+  const n = Math.max(1, Math.ceil(sec / 300), Math.ceil(b.length / 12e6));
+  const cuts = [0];
+  for (let i = 1; i < n; i++) {
+    let p = Math.floor(b.length * i / n);
+    while (p < b.length - 1 && !(b[p] === 255 && (b[p+1] & 224) === 224)) p++;
+    cuts.push(p);
+  }
+  cuts.push(b.length);
+  return { step: sec / n, parts: cuts.slice(1).map((end, i) => b.subarray(cuts[i], end)) };
+}
+
+const base64 = bytes => new Promise(ok => {
+  const r = new FileReader();
+  r.onload = () => ok(r.result.split(',')[1]);
+  r.readAsDataURL(new Blob([bytes]));
+});
+
+async function ask(part) {
+  const body = JSON.stringify({ contents: [{ parts: [
+    { text: $('rules').value },
+    { inline_data: { mime_type: 'audio/mp3', data: await base64(part) } }
+  ] }] });
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + $('model').value.trim() + ':generateContent';
+  for (let t = 1; ; t++) {
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': $('key').value.trim() }, body });
+    const data = await res.json();
+    if (res.ok) {
+      const c = data.candidates?.[0];
+      const text = (c?.content?.parts || []).map(p => p.text || '').join('').trim();
+      if (!text) throw new Error('пустой ответ модели');
+      return c.finishReason === 'STOP' ? text : text + '\n[ВНИМАНИЕ: кусок расшифрован не полностью]';
+    }
+    if (t < 4 && (res.status === 429 || res.status >= 500)) {
+      await new Promise(r => setTimeout(r, t * 20000));
+      continue;
+    }
+    throw new Error(res.status + ': ' + data.error?.message);
+  }
+}
+
+// время внутри куска переводим во время всей записи
+const shift = (text, offset) => text.replace(/\[неразборчиво (\d+):(\d\d)\]/g, (_, m, s) => {
+  const t = Math.round(offset + +m * 60 + +s);
+  return `[неразборчиво ${Math.floor(t/60)}:${String(t%60).padStart(2,'0')}]`;
+});
+
+const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+async function docx(text, name) {
+  const zip = new JSZip();
+  const x = '<?xml version="1.0" encoding="UTF-8"?>';
+  zip.file('[Content_Types].xml', x + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  zip.file('_rels/.rels', x + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+  const body = text.split('\n').map(l => `<w:p><w:r><w:t xml:space="preserve">${esc(l)}</w:t></w:r></w:p>`).join('');
+  zip.file('word/document.xml', x + `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(await zip.generateAsync({ type: 'blob' }));
+  a.download = name + '.docx';
+  a.click();
+}
+
+$('go').onclick = async () => {
+  const files = [...$('files').files];
+  if (!$('key').value.trim() || !$('rules').value.trim() || !files.length)
+    return $('status').textContent = 'Заполните ключ, инструкцию и выберите MP3.';
+  save('rules', $('rules').value);
+  save('key', $('keep').checked ? $('key').value : '');
+  $('go').disabled = true;
+  let failed = 0;
+  for (const file of files) {
+    const name = file.name.replace(/\.mp3$/i, '');
+    const box = document.createElement('article');
+    const h = document.createElement('h2'), pre = document.createElement('pre');
+    h.textContent = name;
+    box.append(h, pre);
+    $('out').append(box);
+    try {
+      const { step, parts } = await split(file);
+      const max = +$('limit').value ? Math.ceil(+$('limit').value * 60 / step) : parts.length;
+      for (let i = 0; i < Math.min(max, parts.length); i++) {
+        $('status').textContent = `${name}: кусок ${i+1} из ${Math.min(max, parts.length)}…`;
+        pre.textContent += shift(await ask(parts[i]), i * step) + '\n';
+      }
+    } catch (e) {
+      failed++;
+      pre.textContent += `\n[ОШИБКА, расшифровка неполная: ${e.message}]`;
+    }
+    for (const [label, fn] of [['Скачать .docx', () => docx(pre.textContent, name)], ['Копировать', () => navigator.clipboard.writeText(pre.textContent)]]) {
+      const btn = document.createElement('button');
+      btn.textContent = label;
+      btn.onclick = fn;
+      box.append(btn);
+    }
+  }
+  $('status').textContent = failed ? `Готово, но с ошибками: ${failed}. Они отмечены в тексте.` : 'Готово.';
+  $('go').disabled = false;
+};
+</script>
+</body>
+</html>
