@@ -27,10 +27,12 @@ pre{white-space:pre-wrap;font:inherit}
 <input id="model" value="gemini-3.8-flash">
 <label for="rules">Инструкция и список слов (вставьте один раз, сохранится)</label>
 <textarea id="rules" rows="8"></textarea>
-<label for="files">MP3-записи (можно несколько)</label>
-<input id="files" type="file" accept=".mp3,audio/mpeg" multiple>
-<label for="limit">Сколько минут обработать (0 — всю запись)</label>
-<input id="limit" type="number" min="0" value="5">
+<label for="files">Аудиозаписи: MP3, M4A, WAV (можно несколько)</label>
+<input id="files" type="file" accept="audio/*,.m4a,.mp3,.wav" multiple>
+<label for="from">С какой минуты (0 — с начала)</label>
+<input id="from" type="number" min="0" value="0">
+<label for="to">По какую минуту (0 — до конца)</label>
+<input id="to" type="number" min="0" value="5">
 <button id="go">Расшифровать</button>
 <p id="status" role="status"></p>
 <div id="out"></div>
@@ -44,26 +46,33 @@ $('rules').value = load('rules') || '';
 $('key').value = load('key') || '';
 $('keep').checked = !!load('key');
 
-const duration = file => new Promise((ok, no) => {
-  const a = new Audio(), url = URL.createObjectURL(file);
-  a.onloadedmetadata = () => { URL.revokeObjectURL(url); ok(a.duration) };
-  a.onerror = () => no(new Error('не удалось прочитать MP3'));
-  a.src = url;
-});
-
-// режем MP3 по началу кадра, примерно по 5 минут
-async function split(file) {
-  const sec = await duration(file);
-  const b = new Uint8Array(await file.arrayBuffer());
-  const n = Math.max(1, Math.ceil(sec / 300), Math.ceil(b.length / 12e6));
-  const cuts = [0];
-  for (let i = 1; i < n; i++) {
-    let p = Math.floor(b.length * i / n);
-    while (p < b.length - 1 && !(b[p] === 255 && (b[p+1] & 224) === 224)) p++;
-    cuts.push(p);
+// браузер сам читает MP3, M4A или WAV; режем на куски по 5 минут в WAV (16 кГц, моно)
+const RATE = 16000;
+function wav(samples) {
+  const v = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const str = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); v.setUint32(4, 36 + samples.length * 2, true); str(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, RATE, true); v.setUint32(28, RATE * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, samples.length * 2, true);
+  samples.forEach((x, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x)) * 32767, true));
+  return new Uint8Array(v.buffer);
+}
+async function split(file, from, to) {
+  let audio;
+  try { audio = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await file.arrayBuffer()); }
+  catch { throw new Error('браузер не смог открыть эту запись'); }
+  const channels = Array.from({ length: audio.numberOfChannels }, (_, c) => audio.getChannelData(c));
+  const start = from * 60, end = to ? Math.min(to * 60, audio.duration) : audio.duration;
+  if (start >= end) throw new Error('проверьте минуты: такого отрезка в записи нет');
+  const step = 300, parts = [];
+  for (let t = start; t < end; t += step) {
+    const a = Math.floor(t * RATE), b = Math.floor(Math.min(t + step, end) * RATE);
+    const mono = new Float32Array(b - a);
+    for (const ch of channels) for (let i = a; i < b; i++) mono[i - a] += ch[i] / channels.length;
+    parts.push(mono);
   }
-  cuts.push(b.length);
-  return { step: sec / n, parts: cuts.slice(1).map((end, i) => b.subarray(cuts[i], end)) };
+  return { start, step, parts };
 }
 
 const base64 = bytes => new Promise(ok => {
@@ -75,7 +84,7 @@ const base64 = bytes => new Promise(ok => {
 async function ask(part) {
   const body = JSON.stringify({ contents: [{ parts: [
     { text: $('rules').value },
-    { inline_data: { mime_type: 'audio/mp3', data: await base64(part) } }
+    { inline_data: { mime_type: 'audio/wav', data: await base64(wav(part)) } }
   ] }] });
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + $('model').value.trim() + ':generateContent';
   for (let t = 1; ; t++) {
@@ -119,24 +128,23 @@ async function docx(text, name) {
 $('go').onclick = async () => {
   const files = [...$('files').files];
   if (!$('key').value.trim() || !$('rules').value.trim() || !files.length)
-    return $('status').textContent = 'Заполните ключ, инструкцию и выберите MP3.';
+    return $('status').textContent = 'Заполните ключ, инструкцию и выберите аудиозапись.';
   save('rules', $('rules').value);
   save('key', $('keep').checked ? $('key').value : '');
   $('go').disabled = true;
   let failed = 0;
   for (const file of files) {
-    const name = file.name.replace(/\.mp3$/i, '');
+    const name = file.name.replace(/\.[^.]+$/, '');
     const box = document.createElement('article');
     const h = document.createElement('h2'), pre = document.createElement('pre');
     h.textContent = name;
     box.append(h, pre);
     $('out').append(box);
     try {
-      const { step, parts } = await split(file);
-      const max = +$('limit').value ? Math.ceil(+$('limit').value * 60 / step) : parts.length;
-      for (let i = 0; i < Math.min(max, parts.length); i++) {
-        $('status').textContent = `${name}: кусок ${i+1} из ${Math.min(max, parts.length)}…`;
-        pre.textContent += shift(await ask(parts[i]), i * step) + '\n';
+      const { start, step, parts } = await split(file, +$('from').value, +$('to').value);
+      for (let i = 0; i < parts.length; i++) {
+        $('status').textContent = `${name}: кусок ${i+1} из ${parts.length}…`;
+        pre.textContent += shift(await ask(parts[i]), start + i * step) + '\n';
       }
     } catch (e) {
       failed++;
