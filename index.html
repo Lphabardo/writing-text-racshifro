@@ -43,6 +43,8 @@ audio{width:100%;margin-top:18px}article textarea{min-height:12em}.w button{marg
 <input id="from" type="number" min="0" value="0">
 <label for="to">По какую минуту (0 — до конца)</label>
 <input id="to" type="number" min="0" value="5">
+<label><input id="fresh" type="checkbox"> Расшифровать заново (стереть сохранённое для этой записи и отрезка)</label>
+<p>Клавиши при правке: Ctrl+Пробел: пуск и пауза; Ctrl+запятая: назад на 3 с; Ctrl+точка: вперёд на 3 с; Ctrl+/: медленнее.</p>
 <button id="go">Расшифровать</button>
 <p id="status" role="status"></p>
 <div id="out"></div>
@@ -51,7 +53,7 @@ audio{width:100%;margin-top:18px}article textarea{min-height:12em}.w button{marg
 <script>
 const $ = id => document.getElementById(id);
 const load = k => { try { return localStorage.getItem(k) } catch { return null } };
-const save = (k, v) => { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k) } catch {} };
+const save = (k, v) => { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); return true } catch { return false } };
 const GENERAL = `Ты расшифровываешь аудиозапись интервью на цыганском языке.
 Пиши только то, что слышишь: не переводи, не исправляй и ничего не добавляй.
 Пиши кириллицей. Каждая реплика с новой строки и тире. Русские слова пиши по-русски.
@@ -67,6 +69,8 @@ function showDialect() {
   $('rules').value = load(key('rules')) || (own ? '' : LANG[$('dialect').value] ? plain(LANG[$('dialect').value]) : GENERAL);
   $('swaps').value = load(key('swaps')) ?? (own ? 'мхм =\nугу =\nага =\nэ =\nшто = мишто' : LANG[$('dialect').value] ? '' : 'мхм =\nугу =\nага =');
 }
+$('rules').oninput = () => save(key('rules'), $('rules').value);
+$('swaps').oninput = () => save(key('swaps'), $('swaps').value || ' ');
 showDialect();
 $('key').value = load('key') || '';
 $('keep').checked = !!load('key');
@@ -231,6 +235,7 @@ function check(area, box) {
       btn.onclick = () => {
         area.value = area.value.replace(new RegExp(`(?<![\\p{L}-])${w}(?![\\p{L}-])`, 'giu'),
           m => m[0] !== m[0].toLowerCase() ? v[0].toUpperCase() + v.slice(1) : v);
+        area.oninput?.();
         line.remove();
       };
       line.append(btn);
@@ -271,7 +276,8 @@ $('go').onclick = async () => {
   save('key', $('keep').checked ? $('key').value : '');
   save(key('swaps'), $('swaps').value || ' ');
   $('go').disabled = $('dialect').disabled = true;
-  let failed = 0;
+  let failed = 0, unsaved = false;
+  $('out').textContent = '';
   for (const file of files) {
     const name = file.name.replace(/\.[^.]+$/, '');
     const art = document.createElement('article'), h = document.createElement('h2');
@@ -283,13 +289,22 @@ $('go').onclick = async () => {
     try {
       const extra = await examples();
       const { start, step, parts } = await split(file, +$('from').value, +$('to').value);
+      const id = 'job|' + [$('dialect').value, file.name, file.size, $('from').value, $('to').value, $('size').value].join('|');
+      const cache = $('fresh').checked ? [] : JSON.parse(load(id) || '[]');
+      if ($('fresh').checked) save(id, '');
       for (let i = 0; i < parts.length; i++) {
         $('status').textContent = `${name}: кусок ${i+1} из ${parts.length}…`;
-        const draft = shift(fix(await ask(parts[i], extra), $('swaps').value), start + i * step);
+        const draft = cache[i] ? cache[i].draft : shift(fix(await ask(parts[i], extra), $('swaps').value), start + i * step);
         const player = document.createElement('audio'), area = document.createElement('textarea'), list = document.createElement('div');
         player.controls = true;
         player.src = URL.createObjectURL(new Blob([wav(parts[i])], { type: 'audio/wav' }));
-        area.value = draft;
+        area.value = cache[i] ? cache[i].text : draft;
+        area.oninput = () => {
+          cache[i] = { draft, text: area.value };
+          if (!save(id, JSON.stringify(cache))) { unsaved = true; $('status').textContent = 'ВНИМАНИЕ: автосохранение не работает, скачайте .docx!'; }
+        };
+        area.oninput();
+        area.onfocus = () => current = player;
         list.className = 'w';
         art.append(player);
         button('Медленнее / обычно', () => player.playbackRate = player.playbackRate === 1 ? 0.7 : 1, art);
@@ -325,8 +340,21 @@ $('go').onclick = async () => {
     }, art);
     art.append(result);
   }
-  $('status').textContent = failed ? `Готово, но с ошибками: ${failed}.` : 'Готово. Исправьте текст и скачайте: правки нигде не сохраняются сами.';
+  $('status').textContent = failed ? `Готово, но с ошибками: ${failed}.` : 'Готово. Правки сохраняются в этом браузере; после работы скачайте .docx.';
   $('go').disabled = $('dialect').disabled = false;
+  $('fresh').checked = false;
+  if (unsaved) $('status').textContent += ' Автосохранение не сработало, скачайте .docx!';
+};
+let current;
+onkeydown = e => {
+  if (!e.ctrlKey || !current) return;
+  const act = {
+    Space: () => current.paused ? current.play() : current.pause(),
+    Comma: () => current.currentTime -= 3,
+    Period: () => current.currentTime += 3,
+    Slash: () => current.playbackRate = current.playbackRate === 1 ? 0.7 : 1
+  }[e.code];
+  if (act) { e.preventDefault(); act(); }
 };
 onbeforeunload = e => { if ($('out').children.length) e.preventDefault(); };
 </script>
