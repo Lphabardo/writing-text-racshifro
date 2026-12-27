@@ -9,7 +9,7 @@
 @media(prefers-color-scheme:dark){:root{--bg:#10201d;--fg:#e4efec;--box:#182d29;--line:#365049;--acc:#4fbfa8}}
 body{margin:0 auto;max-width:720px;padding:20px;background:var(--bg);color:var(--fg);font:17px/1.5 Georgia,serif}
 label{display:block;margin:18px 0 4px}
-input,textarea,button{font:inherit;color:inherit;background:var(--box);border:1px solid var(--line);border-radius:6px;padding:9px;box-sizing:border-box}
+input,textarea,select,button{font:inherit;color:inherit;background:var(--box);border:1px solid var(--line);border-radius:6px;padding:9px;box-sizing:border-box}
 input:not([type=checkbox]),textarea{width:100%}
 button{cursor:pointer;margin:14px 8px 0 0}
 #go{background:var(--acc);color:var(--bg);border-color:var(--acc)}
@@ -23,6 +23,8 @@ audio{width:100%;margin-top:18px}article textarea{min-height:12em}.w button{marg
 <label for="key">API-ключ Gemini</label>
 <input id="key" type="password" autocomplete="off">
 <label><input id="keep" type="checkbox"> Запомнить ключ на этом устройстве</label>
+<label for="dialect">Диалект или язык (у каждого своя инструкция, замены и тексты)</label>
+<select id="dialect"><option value="">Котлярский</option><option value="-kish">Кишинёвский</option><option value="-serv">Сэрвицкий</option><option value="-vlah">Влахицкий</option><option value="-rus">Русска рома</option><option value="-lovar">Ловарский</option><option value="-krym">Крымский (крымы)</option><option value="-shan">Шанхайский</option><option value="-lang-ru">Русский язык</option><option value="-lang-en">Английский язык</option><option value="-lang-de">Немецкий язык</option></select>
 <label for="model">Модель</label>
 <input id="model" value="gemini-3.8-flash">
 <label for="rules">Инструкция и список слов (вставьте один раз, сохранится)</label>
@@ -50,8 +52,22 @@ audio{width:100%;margin-top:18px}article textarea{min-height:12em}.w button{marg
 const $ = id => document.getElementById(id);
 const load = k => { try { return localStorage.getItem(k) } catch { return null } };
 const save = (k, v) => { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k) } catch {} };
-$('rules').value = load('rules') || '';
-$('swaps').value = load('swaps') ?? 'мхм =\nугу =\nага =\nэ =\nшто = мишто';
+const GENERAL = `Ты расшифровываешь аудиозапись интервью на цыганском языке.
+Пиши только то, что слышишь: не переводи, не исправляй и ничего не добавляй.
+Пиши кириллицей. Каждая реплика с новой строки и тире. Русские слова пиши по-русски.
+Если не расслышал, пиши [неразборчиво мм:сс]. Сомнительное слово помечай (?).`;
+const key = k => k + $('dialect').value;
+const LANG = { '-lang-ru': 'русском', '-lang-en': 'английском', '-lang-de': 'немецком' };
+const plain = lang => `Ты расшифровываешь аудиозапись на ${lang} языке.
+Пиши только то, что слышишь: не переводи, не пересказывай и ничего не добавляй.
+Используй обычную орфографию и пунктуацию этого языка. Каждая реплика с новой строки и тире.
+Если не расслышал, пиши [неразборчиво мм:сс].`;
+function showDialect() {
+  const own = !$('dialect').value;
+  $('rules').value = load(key('rules')) || (own ? '' : LANG[$('dialect').value] ? plain(LANG[$('dialect').value]) : GENERAL);
+  $('swaps').value = load(key('swaps')) ?? (own ? 'мхм =\nугу =\nага =\nэ =\nшто = мишто' : LANG[$('dialect').value] ? '' : 'мхм =\nугу =\nага =');
+}
+showDialect();
 $('key').value = load('key') || '';
 $('keep').checked = !!load('key');
 
@@ -150,9 +166,16 @@ async function docx(text, name) {
 }
 
 const words = t => t.toLowerCase().match(/[\p{L}]+(-[\p{L}]+)*/gu) || [];
-let refs = load('refs') || '', vocab = new Set(words(refs)), blocks = [];
+let refs = load(key('refs')) || '', vocab = new Set(words(refs));
 const info = () => $('refinfo').textContent = refs ? `Сохранено слов: ${words(refs).length}` : '';
 info();
+$('dialect').onchange = () => {
+  showDialect();
+  refs = load(key('refs')) || '';
+  vocab = new Set(words(refs));
+  $('refs').value = $('samples').value = '';
+  info();
+};
 async function readText(f) {
   if (!/\.docx$/i.test(f.name)) return f.text();
   const xml = await (await JSZip.loadAsync(f)).file('word/document.xml').async('string');
@@ -162,7 +185,7 @@ async function readText(f) {
 $('refs').onchange = async () => {
   refs = (await Promise.all([...$('refs').files].map(readText))).join('\n');
   vocab = new Set(words(refs));
-  save('refs', refs);
+  save(key('refs'), refs);
   info();
 };
 
@@ -244,10 +267,10 @@ $('go').onclick = async () => {
   const files = [...$('files').files];
   if (!$('key').value.trim() || !$('rules').value.trim() || !files.length)
     return $('status').textContent = 'Заполните ключ, инструкцию и выберите аудиозапись.';
-  save('rules', $('rules').value);
+  save(key('rules'), $('rules').value);
   save('key', $('keep').checked ? $('key').value : '');
-  save('swaps', $('swaps').value || ' ');
-  $('go').disabled = true;
+  save(key('swaps'), $('swaps').value || ' ');
+  $('go').disabled = $('dialect').disabled = true;
   let failed = 0;
   for (const file of files) {
     const name = file.name.replace(/\.[^.]+$/, '');
@@ -283,6 +306,7 @@ $('go').onclick = async () => {
     const result = document.createElement('p');
     button('Скачать .docx', () => docx(text(), name), art);
     button('Копировать', () => navigator.clipboard.writeText(text()), art);
+    button('Скачать черновик (без правок)', () => docx(mine.map(x => x.draft).join('\n'), name + ' черновик'), art);
     button('Посчитать точность', () => {
       let same = 0, total = 0; const pairs = [];
       for (const x of mine) {
@@ -296,13 +320,13 @@ $('go').onclick = async () => {
       result.textContent = `Верных слов: ${total ? Math.round(100 * same / total) : 0}%. Частые ошибки: ${often.join('; ') || 'нет'}`;
       if (often.length) button('Добавить в «Замены»', () => {
         $('swaps').value = ($('swaps').value.trim() + '\n' + often.join('\n')).trim();
-        save('swaps', $('swaps').value);
+        save(key('swaps'), $('swaps').value);
       }, result);
     }, art);
     art.append(result);
   }
   $('status').textContent = failed ? `Готово, но с ошибками: ${failed}.` : 'Готово. Исправьте текст и скачайте: правки нигде не сохраняются сами.';
-  $('go').disabled = false;
+  $('go').disabled = $('dialect').disabled = false;
 };
 onbeforeunload = e => { if ($('out').children.length) e.preventDefault(); };
 </script>
