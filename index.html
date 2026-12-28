@@ -33,8 +33,11 @@ audio{width:100%;margin-top:18px}article textarea{min-height:12em}.w button{marg
 <textarea id="swaps" rows="6"></textarea>
 <label for="refs">Мои проверенные тексты (.docx, .txt): для написания и проверки слов</label>
 <input id="refs" type="file" accept=".txt,.docx" multiple><small id="refinfo"></small>
-<label for="samples">Аудиопримеры: до 3 коротких записей и тексты с теми же именами (выбрать всё сразу)</label>
-<input id="samples" type="file" accept="audio/*,.m4a,.txt,.docx" multiple>
+<label for="sampleAudio">Аудиозаписи-примеры: до 3 коротких записей</label>
+<input id="sampleAudio" type="file" accept="audio/*,.m4a,.mp3,.wav" multiple>
+<label for="sampleTexts">Тексты к аудиопримерам: выберите в том же порядке, что и аудио</label>
+<input id="sampleTexts" type="file" accept=".txt,.docx" multiple>
+<small id="sampleInfo">Названия файлов могут не совпадать. Сопоставление выполняется по порядку: первое аудио — первый текст и т. д.</small>
 <label for="size">Длина куска, секунд</label>
 <input id="size" type="number" min="30" max="300" value="60">
 <label for="files">Аудиозаписи: MP3, M4A, WAV (можно несколько)</label>
@@ -177,7 +180,7 @@ $('dialect').onchange = () => {
   showDialect();
   refs = load(key('refs')) || '';
   vocab = new Set(words(refs));
-  $('refs').value = $('samples').value = '';
+  $('refs').value = $('sampleAudio').value = $('sampleTexts').value = '';
   info();
 };
 async function readText(f) {
@@ -186,6 +189,10 @@ async function readText(f) {
   const doc = new DOMParser().parseFromString(xml, 'application/xml');
   return [...doc.getElementsByTagName('w:p')].map(p => [...p.getElementsByTagName('w:t')].map(t => t.textContent).join('')).join('\n');
 }
+$('sampleAudio').onchange = $('sampleTexts').onchange = () => {
+  const a = $('sampleAudio').files.length, t = $('sampleTexts').files.length;
+  $('sampleInfo').textContent = `Выбрано аудио: ${a} из 3; текстов: ${t}. Сопоставление по порядку, названия не учитываются.`;
+};
 $('refs').onchange = async () => {
   refs = (await Promise.all([...$('refs').files].map(readText))).join('\n');
   vocab = new Set(words(refs));
@@ -194,15 +201,23 @@ $('refs').onchange = async () => {
 };
 
 async function examples() {
-  const all = [...$('samples').files], base = f => f.name.replace(/\.[^.]+$/, '');
+  const audios = [...$('sampleAudio').files];
+  const texts = [...$('sampleTexts').files];
   const out = [];
+  if (audios.length > 3) throw new Error('можно выбрать не более 3 аудиопримеров');
+  if (audios.length !== texts.length) {
+    throw new Error(`количество не совпадает: выбрано аудио — ${audios.length}, текстов — ${texts.length}. Для каждого аудио нужен один текст в том же порядке.`);
+  }
   if (refs) out.push({ text: 'Образцы того, как пишутся слова этого диалекта. Это НЕ содержание записи:\n' + refs.split(/\s+/).slice(0, 2500).join(' ') });
-  for (const a of all.filter(f => !/\.(txt|docx)$/i.test(f.name)).slice(0, 3)) {
-    const t = all.find(f => /\.(txt|docx)$/i.test(f.name) && base(f) === base(a));
-    if (!t) throw new Error('нет текста для примера ' + a.name);
+  for (let i = 0; i < audios.length; i++) {
+    const a = audios[i], t = texts[i];
     const { parts } = await split(a, 0, 1.5);
-    out.push({ text: 'Пример записи:' }, { inline_data: { mime_type: 'audio/wav', data: await base64(wav(parts[0])) } },
-      { text: 'Точная расшифровка этого примера:\n' + await readText(t) });
+    if (!parts.length) throw new Error(`не удалось прочитать аудиопример №${i + 1}: ${a.name}`);
+    const transcript = (await readText(t)).trim();
+    if (!transcript) throw new Error(`текст примера №${i + 1} пустой: ${t.name}`);
+    out.push({ text: `Пример записи №${i + 1}:` },
+      { inline_data: { mime_type: 'audio/wav', data: await base64(wav(parts[0])) } },
+      { text: `Точная расшифровка этого примера №${i + 1}:\n` + transcript });
   }
   return out;
 }
